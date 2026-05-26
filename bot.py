@@ -2,7 +2,7 @@ import logging
 import os
 import io
 import asyncio
-import tempfile
+from aiohttp import web
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputFile
 from telegram.ext import (
     Application,
@@ -193,15 +193,8 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------- Compression ----------
 
 def compress_pdf_bytes(input_bytes: bytes, quality: int, max_dim: int) -> bytes:
-    """
-    Compress PDF:
-    - Re-encode images as JPEG with given quality
-    - Downsample images larger than max_dim
-    - Save with garbage collection + deflate
-    """
     src = fitz.open(stream=input_bytes, filetype="pdf")
 
-    # Iterate images and replace with downsampled/JPEG versions
     for page_index in range(len(src)):
         page = src[page_index]
         for img in page.get_images(full=True):
@@ -215,40 +208,20 @@ def compress_pdf_bytes(input_bytes: bytes, quality: int, max_dim: int) -> bytes:
                 if pix is None:
                     continue
 
-                # Convert CMYK / alpha → RGB
                 if pix.n - pix.alpha >= 4 or pix.alpha:
                     pix = fitz.Pixmap(fitz.csRGB, pix)
 
-                # Downsample if oversized
                 w, h = pix.width, pix.height
-                if max(w, h) > max_dim:
-                    scale = max_dim / float(max(w, h))
-                    new_w, new_h = int(w * scale), int(h * scale)
-                    mat = fitz.Matrix(scale, scale)
-                    pix = fitz.Pixmap(pix, 0)  # ensure no alpha
-                    pix = fitz.Pixmap(fitz.csRGB, fitz.Pixmap(pix, new_w, new_h)) \
-                        if False else pix  # fallback no resize if not supported
-                    # Safer resize via image bytes:
-                    try:
-                        from PIL import Image
-                        pil = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                        pil = pil.resize((new_w, new_h), Image.LANCZOS)
-                        buf = io.BytesIO()
-                        pil.save(buf, format="JPEG", quality=quality, optimize=True)
-                        new_bytes = buf.getvalue()
-                        src.update_stream(xref, new_bytes)
-                        continue
-                    except Exception:
-                        pass
-
-                # Re-encode as JPEG (no resize fallback)
                 try:
                     from PIL import Image
-                    pil = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                    pil = Image.frombytes("RGB", [w, h], pix.samples)
+                    if max(w, h) > max_dim:
+                        scale = max_dim / float(max(w, h))
+                        new_w, new_h = int(w * scale), int(h * scale)
+                        pil = pil.resize((new_w, new_h), Image.LANCZOS)
                     buf = io.BytesIO()
                     pil.save(buf, format="JPEG", quality=quality, optimize=True)
-                    new_bytes = buf.getvalue()
-                    src.update_stream(xref, new_bytes)
+                    src.update_stream(xref, buf.getvalue())
                 except Exception as e:
                     logger.warning(f"Image recompress skipped (xref {xref}): {e}")
 
@@ -294,7 +267,6 @@ async def do_compress(update: Update, context: ContextTypes.DEFAULT_TYPE, level:
         await tg_file.download_to_memory(out=in_buf)
         in_bytes = in_buf.getvalue()
 
-        # Run compression in a thread so we don't block the event loop
         loop = asyncio.get_event_loop()
         out_bytes = await loop.run_in_executor(
             None,
@@ -312,7 +284,6 @@ async def do_compress(update: Update, context: ContextTypes.DEFAULT_TYPE, level:
                 f"Result: {human_size(new_size)}\n\n"
                 f"Try a stronger level."
             )
-            # Still send result so they can see
         else:
             saved = original_size - new_size if original_size else 0
             pct = (saved / original_size * 100) if original_size else 0
@@ -345,6 +316,23 @@ async def do_compress(update: Update, context: ContextTypes.DEFAULT_TYPE, level:
         reset_user_state(context)
 
 
+# ---------- Dummy web server (keeps Render Web Service alive) ----------
+
+async def health(request):
+    return web.Response(text="Bot is running")
+
+
+async def run_web():
+    port = int(os.environ.get("PORT", 10000))
+    app = web.Application()
+    app.router.add_get("/", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logger.info(f"Health server listening on port {port}")
+
+
 # ---------- Runner ----------
 
 async def run_bot():
@@ -360,6 +348,9 @@ async def run_bot():
         application.add_handler(CommandHandler("cancel", cancel_command))
         application.add_handler(CallbackQueryHandler(menu_callback))
         application.add_handler(MessageHandler(filters.Document.ALL, handle_document))
+
+        # Start dummy web server so Render keeps the service alive
+        await run_web()
 
         logger.info("Bot is now polling...")
         await application.initialize()
